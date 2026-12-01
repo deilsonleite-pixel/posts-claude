@@ -14,12 +14,7 @@ TXT = "Teste descartável da Central: não publicar."
 SNAP = {"titulo": "Teste", "texto": TXT, "midia_n": 1, "formato": "post"}
 falhas = []
 
-def post(uuid, quando, redes=("instagram", "facebook"), draft=False, text=TXT, n=1):
-    return {"id": 1, "uuid": uuid, "publicationDate": {"dateTime": quando + ":00", "timezone": "America/Sao_Paulo"}, "text": text,
-            "providers": [{"network": r, "status": "PENDING"} for r in redes], "media": ["m"] * n, "autoPublish": True, "draft": draft,
-            "instagramData": {"type": "POST"}}
-
-def roda(central, fluxo, posts=None, pecas=None, extra=None):
+def roda(central, fluxo, pecas=None, extra=None):
     d = tempfile.mkdtemp()
     os.makedirs(d + "/fluxo"); os.makedirs(d + "/pecas")
     for k, v in fluxo.items():
@@ -27,8 +22,6 @@ def roda(central, fluxo, posts=None, pecas=None, extra=None):
     for k, v in (pecas or {}).items():
         json.dump(v, open(f"{d}/pecas/{k}.json", "w"))
     args = ["python3", W, "plano", central, d]
-    if posts is not None:
-        json.dump({"data": posts}, open(d + "/posts.json", "w")); args += ["--posts", d + "/posts.json"]
     args += extra or []
     r = json.loads(subprocess.check_output(args))
     shutil.rmtree(d)
@@ -45,72 +38,50 @@ def ok(nome, cond, r):
 APR = {"on": True, "rev": 1}
 PEC = {"x": {"tipo": "post", "rev": 1, "data": FUT[:10]}}
 
+# Marcelão: agendamento só no mLabs, pelo executor do mLabs (o script só diz o que encaminhar)
 # 1. aprovado sem "Pode postar" não gera envio
-r = roda("marcelao", {"x": {"aprov": APR}}, [], PEC)
+r = roda("marcelao", {"x": {"aprov": APR}}, PEC)
 ok("Aprovar sozinho não agenda", not r["acoes"], r)
 
-# 2. Pode postar gera exatamente um envio (IG+FB no mesmo post)
-r = roda("marcelao", {"x": {"aprov": APR, "aut": aut()}}, [], PEC)
-ok("Pode postar cria um único agendamento com as duas redes", len(r["acoes"]) == 1 and r["acoes"][0]["tipo"] == "metricool_criar" and r["acoes"][0]["redes"] == ["facebook", "instagram"], r)
+# 2. Pode postar gera exatamente um pedido ao executor do mLabs (IG+FB juntos)
+r = roda("marcelao", {"x": {"aprov": APR, "aut": aut()}}, PEC)
+ok("Pode postar encaminha um único pedido ao executor do mLabs com as duas redes", len(r["acoes"]) == 1 and r["acoes"][0]["tipo"] == "mlabs_executor" and r["acoes"][0]["pedido"] == "agendar" and r["acoes"][0]["redes"] == ["facebook", "instagram"] and r["acoes"][0]["claim"]["plat"]["instagram"]["st"] == "encaminhado", r)
+ok("Plataforma do Marcelão é o mLabs", r["plataforma"] == "mlabs" and r["status_plataforma"]["plataforma"] == "mLabs", r)
 
-# 3. clique repetido / rodada simultânea: envio recente em andamento não repete
-pl = {k: {"st": "enviando", "aut": "A1", "desde": iso(NOW - dt.timedelta(minutes=3)), "tent": 1, "quando": FUT} for k in ("instagram", "facebook")}
-r = roda("marcelao", {"x": {"aprov": APR, "aut": aut(), "plat": pl}}, [], PEC)
-ok("Envio em andamento não é repetido", not r["acoes"], r)
+# 3. clique repetido: já encaminhado ou já agendado no mLabs (externo) não repete
+for st in ("encaminhado", "externo"):
+    pl = {k: {"st": st, "aut": "A1", "quando": FUT, "rev": 1} for k in ("instagram", "facebook")}
+    r = roda("marcelao", {"x": {"aprov": APR, "aut": aut(), "plat": pl}}, PEC)
+    ok(f"Já {st}: não encaminha de novo", not r["acoes"], r)
 
-# 4. resultado incerto: consulta antes de repetir -> adota o que já existe
-pl = {k: {"st": "enviando", "aut": "A1", "desde": iso(NOW - dt.timedelta(minutes=40)), "tent": 1, "quando": FUT} for k in ("instagram", "facebook")}
-r = roda("marcelao", {"x": {"aprov": APR, "aut": aut(), "plat": pl}}, [post("U9", FUT)], PEC)
-ok("Resultado incerto: acha o agendamento e não envia de novo", not [a for a in r["acoes"] if a["tipo"] == "metricool_criar"] and any(m["patch"].get("plat", {}).get("instagram", {}).get("st") == "agendado" for m in r["marcas"]), r)
+# 4. retirar aprovação: pede ao executor para cancelar no mLabs
+pl = {k: {"st": "externo", "aut": "A1", "ext": {"plataforma": "mlabs", "id": "M1"}, "quando": FUT, "rev": 1} for k in ("instagram", "facebook")}
+r = roda("marcelao", {"x": {"aprov": {"on": False, "rev": 1}, "aut": None, "plat": pl}}, PEC)
+ok("Retirar aprovação pede cancelamento no mLabs", len(r["acoes"]) == 1 and r["acoes"][0]["pedido"] == "cancelar" and r["acoes"][0]["redes"] == ["facebook", "instagram"], r)
+r = roda("marcelao", {"x": {"aprov": {"on": False, "rev": 1}, "plat": {k: dict(v, st="cancelando") for k, v in pl.items()}}}, PEC)
+ok("Cancelamento já pedido não repete", not r["acoes"], r)
 
-# 5. resultado incerto sem registro: nova tentativa controlada (tent 2), e falha após 3
-r = roda("marcelao", {"x": {"aprov": APR, "aut": aut(), "plat": pl}}, [], PEC)
-ok("Sem registro após 20 min: nova tentativa numerada", len(r["acoes"]) == 1 and r["acoes"][0]["claim"]["plat"]["instagram"]["tent"] == 2, r)
-pl3 = {k: dict(v, tent=3) for k, v in pl.items()}
-r = roda("marcelao", {"x": {"aprov": APR, "aut": aut(), "plat": pl3}}, [], PEC)
-ok("Após 3 tentativas: Falha no agendamento, sem novo envio", not r["acoes"] and any(m["patch"].get("plat", {}).get("instagram", {}).get("st") == "falha" for m in r["marcas"]), r)
+# 5. nova versão (rev 2): autorização da v1 não vale -> cancela a v1 e não reenvia sozinho
+r = roda("marcelao", {"x": {"aprov": APR, "aut": aut(), "plat": pl}}, {"x": {"tipo": "post", "rev": 2, "data": FUT[:10]}})
+ok("Nova versão não fica agendada com a versão velha", [a["pedido"] for a in r["acoes"]] == ["cancelar"], r)
 
-# 6. confirmado de verdade só quando o registro confere
-pl = {k: {"st": "enviado", "aut": "A1", "ext": {"uuid": "U1"}, "desde": iso(NOW), "tent": 1, "quando": FUT} for k in ("instagram", "facebook")}
-r = roda("marcelao", {"x": {"aprov": APR, "aut": aut(), "plat": pl}}, [post("U1", FUT)], PEC)
-ok("Registro conferido vira Agendado", all(m["patch"]["plat"][k]["st"] == "agendado" for m in r["marcas"] if m["patch"].get("plat") for k in ("instagram", "facebook")), r)
-r = roda("marcelao", {"x": {"aprov": APR, "aut": aut(), "plat": pl}}, [post("U1", FUT, draft=True)], PEC)
-ok("Rascunho não conta como agendado", not any(m["patch"].get("plat", {}).get("instagram", {}).get("st") == "agendado" for m in r["marcas"]), r)
-r = roda("marcelao", {"x": {"aprov": APR, "aut": aut(), "plat": pl}}, [post("U1", FUT, text="outra legenda")], PEC)
-ok("Legenda diferente: corrige em vez de confirmar", any(a["tipo"] == "metricool_atualizar" for a in r["acoes"]), r)
-
-# 7. retirar aprovação cancela o agendamento existente
-pl = {k: {"st": "agendado", "aut": "A1", "ext": {"uuid": "U1"}, "quando": FUT, "rev": 1} for k in ("instagram", "facebook")}
-r = roda("marcelao", {"x": {"aprov": {"on": False, "rev": 1}, "aut": None, "plat": pl}}, [post("U1", FUT)], PEC)
-ok("Retirar aprovação cancela no Metricool", len(r["acoes"]) == 1 and r["acoes"][0]["tipo"] == "metricool_cancelar" and r["acoes"][0]["info"]["draft"] is True, r)
-r = roda("marcelao", {"x": {"aprov": {"on": False, "rev": 1}, "plat": {k: dict(v, st="cancelando") for k, v in pl.items()}}}, [post("U1", FUT, draft=True)], PEC)
-ok("Cancelamento confirmado quando a plataforma mostra rascunho", all(m["patch"]["plat"][k]["st"] == "cancelado" for m in r["marcas"] if m["patch"].get("plat") for k in ("instagram", "facebook")), r)
-
-# 8. alteração concluída (rev 2): autorização da v1 não vale -> cancela agendamento da v1, não reenvia sozinho
-r = roda("marcelao", {"x": {"aprov": APR, "aut": aut(), "plat": pl}}, [post("U1", FUT)], {"x": {"tipo": "post", "rev": 2, "data": FUT[:10]}})
-ok("Nova versão não fica agendada com a versão velha", any(a["tipo"] == "metricool_cancelar" for a in r["acoes"]) and not any(a["tipo"] == "metricool_criar" for a in r["acoes"]), r)
-
-# 9. redes independentes: YouTube não conectado falha, Instagram segue
+# 6. redes independentes: YouTube não é agendado pelo mLabs desta Central, Instagram segue
 q = {"instagram": FUT2, "youtube": FUT2[:10] + "T19:30"}
 a9 = {"id": "A9", "rev": 1, "redes": q, "em": iso(NOW), "snap": dict(SNAP, formato="reel")}
-r = roda("marcelao", {"r1": {"aprov": APR, "aut": a9}}, [])
-ok("Cada rede com sua situação (IG envia, YT falha por falta de conexão)", any(a["tipo"] == "metricool_criar" and a["redes"] == ["instagram"] for a in r["acoes"]) and any(m["patch"].get("plat", {}).get("youtube", {}).get("erro_cod") == "rede_nao_conectada" for m in r["marcas"]), r)
+r = roda("marcelao", {"r1": {"aprov": APR, "aut": a9}})
+ok("Cada rede com sua situação (IG encaminha, YT falha por falta de conexão)", any(a["pedido"] == "agendar" and a["redes"] == ["instagram"] for a in r["acoes"]) and any(m["patch"].get("plat", {}).get("youtube", {}).get("erro_cod") == "rede_nao_conectada" for m in r["marcas"]), r)
 
-# 10. horário vencido não vira publicação imediata
-r = roda("marcelao", {"x": {"aprov": APR, "aut": aut(q=PAST)}}, [], PEC)
-ok("Horário passado: pede nova data, não envia", not r["acoes"] and any(m["patch"].get("plat", {}).get("instagram", {}).get("erro_cod") == "horario_passou" for m in r["marcas"]), r)
+# 7. horário vencido não vira publicação imediata
+r = roda("marcelao", {"x": {"aprov": APR, "aut": aut(q=PAST)}}, PEC)
+ok("Horário passado: pede nova data, não encaminha", not r["acoes"] and any(m["patch"].get("plat", {}).get("instagram", {}).get("erro_cod") == "horario_passou" for m in r["marcas"]), r)
 
-# 11. agendamento apagado direto no Metricool: central corrige e encerra a autorização
-r = roda("marcelao", {"x": {"aprov": APR, "aut": aut(), "plat": pl}}, [], PEC)
-ok("Removido na plataforma: deixa de mostrar Agendado", any(m["patch"].get("plat", {}).get("instagram", {}).get("st") == "cancelado_ext" for m in r["marcas"]) and any(m["patch"].get("aut", 1) is None for m in r["marcas"]), r)
-
-# 12. excluir peça agendada: cancela primeiro, limpa depois, nunca reenvia
-exc = {"em": iso(NOW), "estado": "cancelando", "arquivos": [{"path": "img/x.png"}], "src": "peca"}
-r = roda("marcelao", {"x": {"excluido": exc, "aprov": {"on": False}, "plat": pl}}, [post("U1", FUT)], {})
-ok("Excluída e agendada: pede cancelamento, ainda não limpa", [a["tipo"] for a in r["acoes"]] == ["metricool_cancelar"], r)
-r = roda("marcelao", {"x": {"excluido": exc, "aprov": {"on": False}, "plat": {k: dict(v, st="cancelado") for k, v in pl.items()}}}, [], {})
+# 8. excluir peça agendada: cancela primeiro, limpa depois, nunca reenvia
+exc = {"em": iso(NOW), "estado": "pendente", "arquivos": [{"path": "img/x.png"}], "src": "peca"}
+r = roda("marcelao", {"x": {"excluido": exc, "aprov": {"on": False}, "plat": pl}}, {})
+ok("Excluída e agendada: pede cancelamento, ainda não limpa", [a.get("pedido") for a in r["acoes"]] == ["cancelar"] and any(m["patch"].get("excluido", {}).get("estado") == "cancelando" for m in r["marcas"]), r)
+r = roda("marcelao", {"x": {"excluido": dict(exc, estado="cancelando"), "aprov": {"on": False}, "plat": {k: dict(v, st="cancelado") for k, v in pl.items()}}}, {})
 ok("Cancelamento confirmado: segue para apagar arquivos", [a["tipo"] for a in r["acoes"]] == ["limpar_arquivos"], r)
-r = roda("marcelao", {"x": {"excluido": dict(exc, estado="concluido"), "aut": aut(), "aprov": APR}}, [], {})
+r = roda("marcelao", {"x": {"excluido": dict(exc, estado="concluido"), "aut": aut(), "aprov": APR}}, {})
 ok("Excluída não volta a ser enviada (tarefa antiga bloqueada)", not r["acoes"], r)
 
 # 13. Cunha via Zoho Social (API simulada, sem rede)
@@ -298,10 +269,6 @@ res = m.zoho_criar("cunha", af)
 ok("Zoho: token recusado (401) é renovado uma vez e o envio segue", res["ok"] and env == ["T2", "T3"] and len(pedidos) == 3, {"res": res, "env": env})
 urllib.request.urlopen = urlopen0
 shutil.rmtree(tmpd)
-
-# 14. Metricool fora do ar: mantém aguardando, não marca falha nas peças
-r = roda("marcelao", {"x": {"aprov": APR, "aut": aut(), "plat": pl}}, None, PEC, ["--sem-conexao", "timeout"])
-ok("Sem resposta da plataforma: nada muda nas peças", not r["acoes"] and not r["marcas"] and r["status_plataforma"]["ok"] is False, r)
 
 # 14. Zoho: post agendado fora do fluxo com hora diferente da Central (caso 16/10: data sem hora saiu à meia-noite)
 import datetime as _dt

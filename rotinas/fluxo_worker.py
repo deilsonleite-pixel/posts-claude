@@ -1,15 +1,16 @@
 #!/usr/bin/env python3
 """Rotina das Centrais (Marcelão / Cunha Law): decide o que precisa ir para a plataforma.
 
-Não fala com a internet. Quem chama o Metricool, o Drive e o banco da Central é a tarefa
-agendada do Claude (ver ../tarefas/fila.md); este script só lê os arquivos baixados e diz,
+Marcelão: o agendamento é só no mLabs, feito pelo executor do mLabs; o script só diz o que encaminhar a ele.
+Cunha Law: o script fala com o Zoho Social pela API. O banco da Central é lido pela tarefa
+agendada do Claude (ver FILA.md); este script só lê os arquivos baixados e diz,
 de forma determinística, o que fazer, para que duas rodadas nunca dupliquem um agendamento.
 
 Uso:
-  fluxo_worker.py plano   <central> <dump_dir> [--posts posts.json | --sem-conexao "msg"]
+  fluxo_worker.py plano   <central> <dump_dir> [--sem-conexao "msg"]
   fluxo_worker.py midia   <central> <dump_dir> <doc_id>          copia a mídia da peça para o Drive
   fluxo_worker.py limpar  <central> <dump_dir> <doc_id> [--executar]   arquivos exclusivos da peça excluída
-  fluxo_worker.py migrar  <central> <dump_dir> [--posts posts.json]    cria fluxo/<id> para peças antigas
+  fluxo_worker.py migrar  <central> <dump_dir>                         cria fluxo/<id> para peças antigas
   fluxo_worker.py zoho-hora <central> <acao.json>                     troca só a hora de um post do Zoho (só quando o Deilson pedir)
   fluxo_worker.py zoho-listar cunha <AAAA-MM-DD>                       posts agendados no Zoho dessa data em diante
   fluxo_worker.py zoho-legenda cunha <acao.json>                      troca só as hashtags de um post agendado (5, regra 21/10)
@@ -19,7 +20,6 @@ Uso:
   fluxo_worker.py plano-b-saida cunha <dump_dir>                      plano B: agendados no mLabs com horário passado, para conferir
 
 dump_dir contém pecas/*.json e fluxo/*.json (ArtifactData list com out_dir).
-posts.json é a resposta crua de getScheduledPosts do Metricool ({"data":[...]}) ou a lista.
 Datas: tudo em America/Sao_Paulo ("AAAA-MM-DDTHH:MM").
 """
 import json, os, re, sys, glob, shutil, subprocess, tempfile, time, unicodedata, datetime as dt
@@ -70,14 +70,6 @@ def load_dir(d):
                 e["ext"] = {"url": e["ext"]}
     return out
 
-def load_posts(path):
-    if not path:
-        return []
-    d = json.load(open(path))
-    if isinstance(d, dict):
-        d = d.get("data", [])
-    return d or []
-
 def rev_of(doc_id, pecas, fx):
     if doc_id in pecas:
         return int(pecas[doc_id].get("rev") or 1)
@@ -91,287 +83,81 @@ def aut_ok(f, rev):
     a = f.get("aut")
     return a if a and aprov_ok(f, rev) and int(a.get("rev") or 0) == rev and a.get("redes") else None
 
-# ---------------- Metricool ----------------
-IG_TYPE = {"post": "POST", "carrossel": "POST", "reel": "REEL"}
-FB_TYPE = {"post": "POST", "carrossel": "POST", "reel": "REEL"}
+# ---------------- Marcelão: agendamento só no mLabs ----------------
+# Quem agenda e cancela no mLabs é o executor do mLabs (thread do projeto com o conector mLabs; endereço no texto da rotina).
+# Este script não fala com o mLabs: só diz, uma vez por autorização, o que encaminhar ao executor.
+ATIVOS = ("encaminhado", "externo", "agendado", "enviado", "enviando", "cancelando")
 
-def post_dt(p):
-    pd = p.get("publicationDate") or {}
-    s, tz = pd.get("dateTime", ""), pd.get("timezone") or "America/Sao_Paulo"
-    try:
-        d = dt.datetime.strptime(s[:16], "%Y-%m-%dT%H:%M").replace(tzinfo=ZoneInfo(tz))
-        return d.astimezone(SP).strftime("%Y-%m-%dT%H:%M")
-    except Exception:
-        return ""
-
-def post_redes(p):
-    return {pr.get("network"): pr for pr in (p.get("providers") or [])}
-
-def find_post(posts, uuid):
-    for p in posts:
-        if str(p.get("uuid")) == str(uuid):
-            return p
-    return None
-
-def match_post(posts, quando, texto, usados):
-    """Agendamento já existente para este conteúdo (mesmo horário + mesmo começo de texto)."""
-    t = norm(texto)[:60]
-    for p in posts:
-        if str(p.get("uuid")) in usados or p.get("draft"):
-            continue
-        if post_dt(p) == quando and t and norm(p.get("text"))[:60] == t:
-            return p
-    return None
-
-def build_info(snap, redes, quando, midia_urls, formato):
-    info = {
-        "autoPublish": True, "draft": False, "descendants": [], "firstCommentText": "",
-        "hasNotReadNotes": False, "media": midia_urls, "mediaAltText": [None] * len(midia_urls),
-        "providers": [{"network": r} for r in redes], "shortener": False,
-        "smartLinkData": {"ids": []}, "text": (snap.get("yt_texto") or snap.get("texto", "")) if redes == ["youtube"] else snap.get("texto", ""),
-        "publicationDate": {"dateTime": quando + ":00", "timezone": "America/Sao_Paulo"},
-    }
-    if "instagram" in redes:
-        info["instagramData"] = {"type": IG_TYPE.get(formato, "POST"), "showReelOnFeed": True, "isAiGenerated": False, "collaborators": []}
-    if "facebook" in redes:
-        info["facebookData"] = {"type": FB_TYPE.get(formato, "POST")}
-    if "youtube" in redes:
-        info["youtubeData"] = {"title": snap.get("yt_titulo") or snap.get("titulo", "")[:95], "type": "short" if formato == "reel" else "video",
-                               "privacy": "public", "madeForKids": False, "tags": snap.get("yt_tags") or []}
-    return info
-
-def info_from_post(p, **over):
-    keep = ["autoPublish", "descendants", "draft", "firstCommentText", "hasNotReadNotes", "media", "mediaAltText", "shortener",
-            "smartLinkData", "text", "publicationDate", "twitterData", "facebookData", "instagramData", "youtubeData", "tiktokData"]
-    info = {k: p[k] for k in keep if k in p}
-    info["providers"] = [{"network": pr.get("network")} for pr in p.get("providers") or []]
-    info.setdefault("smartLinkData", {"ids": []})
-    info.setdefault("descendants", [])
-    info.update(over)
-    return info
-
-def verifica(p, quando, rede, snap, formato):
-    """Confere o registro na plataforma. Retorna lista de divergências (vazia = agendado de verdade)."""
-    erros = []
-    if p.get("draft"):
-        erros.append("está como rascunho")
-    if p.get("autoPublish") is False:
-        erros.append("está como notificação (sem publicação automática)")
-    if post_dt(p) != quando:
-        erros.append(f"horário na plataforma {post_dt(p) or '?'} ≠ {quando}")
-    pr = post_redes(p).get(rede)
-    if not pr:
-        erros.append(f"{rede} não está entre as redes do agendamento")
-    elif (pr.get("status") or "").upper() in ("ERROR", "FAILED", "REJECTED"):
-        erros.append(f"{rede}: {pr.get('detailedStatus') or pr.get('status')}")
-    if snap.get("texto") is not None and norm(p.get("text")) != norm(snap.get("texto")):
-        erros.append("legenda diferente da versão autorizada")
-    n = snap.get("midia_n")
-    if n is not None and len(p.get("media") or []) != n:
-        erros.append(f"{len(p.get('media') or [])} mídia(s) na plataforma, esperado {n}")
-    if rede == "instagram":
-        tipo = ((p.get("instagramData") or {}).get("type") or "POST").upper()
-        if tipo != IG_TYPE.get(formato, "POST"):
-            erros.append(f"formato {tipo} ≠ {IG_TYPE.get(formato)}")
-    return erros
-
-# ---------------- plano ----------------
 def plat_entry(st, **kw):
     e = {"st": st, "ext": None, "quando": None, "rev": None, "aut": None, "sync": None, "erro": None, "erro_cod": None, "desde": None, "tent": 0}
     e.update(kw)
     return e
 
-def plano(central, dump, posts_path=None, sem_conexao=None):
+def plano(central, dump, sem_conexao=None):
     c = CFG["centrais"][central]
     pecas = load_dir(os.path.join(dump, "pecas"))
     fluxo = load_dir(os.path.join(dump, "fluxo"))
-    posts = load_posts(posts_path)
-    conectadas = set(c.get("redes_conectadas") or [])
-    nome = c["plataforma_nome"]
-    acoes, marcas, avisos = [], [], []
-    usados = set()
-    for f in fluxo.values():
-        for e in (f.get("plat") or {}).values():
-            if e and e.get("ext") and e["ext"].get("uuid"):
-                usados.add(str(e["ext"]["uuid"]))
-
     if c["plataforma"] == "instagram_rotina":
         return plano_rotina_instagram(central, c, pecas, fluxo, dump)
     if c["plataforma"] == "zoho":
         return plano_zoho(central, c, pecas, fluxo, dump, sem_conexao)
-    if c["plataforma"] == "zoho":
-        status = {"ok": False, "msg": c.get("zoho_msg"), "acao": c.get("zoho_acao"), "em": now_iso(), "plataforma": nome}
-    elif sem_conexao:
-        status = {"ok": False, "msg": f"O {nome} não respondeu: {sem_conexao}", "acao": "A rotina tenta de novo em 10 min. Se continuar, reconecte o Metricool nos conectores do Claude.", "em": now_iso(), "plataforma": nome}
-    else:
-        status = {"ok": True, "msg": "", "acao": "", "em": now_iso(), "plataforma": nome, "redes": sorted(conectadas)}
-    plataforma_ok = status["ok"]
+    if c["plataforma"] == "mlabs":
+        return plano_mlabs(central, c, pecas, fluxo)
+    raise SystemExit(f"plataforma desconhecida: {c['plataforma']}")
 
+def plano_mlabs(central, c, pecas, fluxo):
+    conectadas = set(c.get("redes_conectadas") or [])
+    nome = c["plataforma_nome"]
+    acoes, marcas, avisos = [], [], []
+    status = {"ok": True, "msg": "", "acao": "", "em": now_iso(), "plataforma": nome, "redes": sorted(conectadas)}
     for doc, f in sorted(fluxo.items()):
         rev = rev_of(doc, pecas, f)
         plat = f.get("plat") or {}
         exc = f.get("excluido")
         aut = None if exc else aut_ok(f, rev)
-        snap = (aut or {}).get("snap") or {}
-        formato = snap.get("formato") or (pecas.get(doc, {}).get("tipo")) or ("post" if doc in pecas else "reel")
-        want = {}
-        if aut:
-            for r, q in aut["redes"].items():
-                want[r] = q
         patch_plat = {}
 
         def mark(r, e, motivo):
             patch_plat[r] = e
             avisos.append(f"{doc} · {r}: {motivo}")
 
-        # 1) o que já existe na plataforma para este item
-        grupos_exist = {}   # uuid -> {post, redes:set}
-        for r, e in plat.items():
-            if not e:
-                continue
-            uuid = (e.get("ext") or {}).get("uuid")
-            if uuid and e.get("st") in ("agendado", "enviado", "enviando", "cancelando", "divergente"):
-                grupos_exist.setdefault(str(uuid), {"post": find_post(posts, uuid), "redes": set(), "e": e})["redes"].add(r)
+        # 1) agendado no mLabs sem autorização válida (retirada, nova versão ou excluída) -> pedir cancelamento ao executor
+        cancelar = [r for r, e in plat.items() if e and e.get("st") in ATIVOS and e.get("st") != "cancelando"
+                    and not (aut and r in aut["redes"] and e.get("aut") == aut["id"])]
+        if cancelar:
+            acoes.append({"tipo": "mlabs_executor", "pedido": "cancelar", "doc": doc, "redes": sorted(cancelar),
+                          "ext": {r: plat[r].get("ext") for r in cancelar},
+                          "claim": {"plat": {r: dict(plat[r], st="cancelando", desde=now_iso()) for r in cancelar}},
+                          "motivo": "peça excluída" if exc else ("não está mais autorizada" if not aut else "rede/horário/versão mudou")})
 
-        if not plataforma_ok:
-            if c["plataforma"] == "zoho":
-                for r, q in want.items():
-                    e = plat.get(r) or {}
-                    if not (e.get("st") == "falha" and e.get("aut") == aut["id"] and e.get("erro_cod") == "sem_conexao"):
-                        mark(r, plat_entry("falha", quando=q, rev=rev, aut=aut["id"], erro=f"{nome} sem conexão: nada foi enviado. {c.get('zoho_acao')}", erro_cod="sem_conexao", desde=now_iso()), "zoho sem conexão")
-            if patch_plat:
-                marcas.append({"doc": doc, "patch": {"plat": patch_plat}})
-            continue
-
-        # 2) agendamentos existentes que não deveriam existir (ou mudaram) -> cancelar / ajustar
-        for uuid, g in grupos_exist.items():
-            p = g["post"]
-            e = g["e"]
-            if p is None:
-                # sumiu da lista de agendados
-                q = e.get("quando")
-                if e.get("st") == "enviando":
-                    continue  # tratado abaixo (consulta antes de repetir)
-                for r in g["redes"]:
-                    if q and q_dt(q) <= AGORA + dt.timedelta(minutes=2):
-                        mark(r, plat_entry("concluido", ext=e.get("ext"), quando=q, rev=e.get("rev"), aut=e.get("aut"), sync=now_iso()), "saiu da fila no horário")
-                    elif e.get("st") == "cancelando":
-                        mark(r, plat_entry("cancelado", ext=e.get("ext"), quando=q, rev=e.get("rev"), sync=now_iso()), "cancelamento confirmado (não está mais na fila)")
-                    else:
-                        mark(r, plat_entry("cancelado_ext", ext=e.get("ext"), quando=q, rev=e.get("rev"), sync=now_iso()), "sumiu da plataforma antes do horário")
-                        if aut and r in want:
-                            want.pop(r, None)
-                            marcas.append({"doc": doc, "patch": {"aut": None}, "evento": ("cancelado_ext", f"{r}: agendamento removido direto no {nome}; autorização encerrada")})
-                continue
-            redes_post = set(post_redes(p).keys())
-            quer = {r for r in redes_post if want.get(r) == post_dt(p)} if not p.get("draft") else set()
-            if p.get("draft"):
-                for r in g["redes"]:
-                    if e.get("st") == "cancelando" or r not in want:
-                        mark(r, plat_entry("cancelado", ext=e.get("ext"), quando=e.get("quando"), rev=e.get("rev"), sync=now_iso(), erro="Ficou como rascunho no Metricool (dá para apagar lá)."), "cancelado (rascunho)")
-                    else:
-                        mark(r, plat_entry("cancelado_ext", ext=e.get("ext"), quando=e.get("quando"), rev=e.get("rev"), sync=now_iso()), "virou rascunho na plataforma")
-                        want.pop(r, None)
-                        marcas.append({"doc": doc, "patch": {"aut": None}, "evento": ("cancelado_ext", f"{r}: agendamento virou rascunho no {nome}; autorização encerrada")})
-                continue
-            if not quer:
-                acoes.append({"tipo": "metricool_cancelar", "doc": doc, "uuid": uuid, "id": p.get("id"),
-                              "blogId": c.get("metricool_blog_id"), "info": info_from_post(p, draft=True),
-                              "claim": {"plat": {r: dict(e, st="cancelando", desde=now_iso()) for r in redes_post if r in plat}},
-                              "motivo": "não está mais autorizado" if not aut else "rede/horário mudou"})
-                continue
-            if quer != redes_post:
-                novas = sorted(quer)
-                acoes.append({"tipo": "metricool_atualizar", "doc": doc, "uuid": uuid, "id": p.get("id"), "blogId": c.get("metricool_blog_id"),
-                              "info": info_from_post(p, providers=[{"network": r} for r in novas]),
-                              "claim": {"plat": {r: dict(plat.get(r) or {}, st="cancelando", desde=now_iso()) for r in redes_post - quer if r in plat}},
-                              "motivo": "tirar redes que não estão mais autorizadas: " + ", ".join(sorted(redes_post - quer))})
-            # conferir cada rede autorizada deste post
-            for r in quer:
-                erros = verifica(p, want[r], r, snap, formato)
+        # 2) redes autorizadas ainda não encaminhadas ao executor -> encaminhar (uma vez por autorização)
+        if aut:
+            grupos = {}
+            for r, q in aut["redes"].items():
                 e0 = plat.get(r) or {}
-                if not erros:
-                    last = parse_iso(e0.get("sync") or "")
-                    if not (e0.get("st") == "agendado" and e0.get("aut") == aut["id"] and e0.get("quando") == want[r] and last and (dt.datetime.now(dt.timezone.utc) - last).total_seconds() < SYNC_REFRESH_H * 3600):
-                        mark(r, plat_entry("agendado", ext={"uuid": uuid, "id": p.get("id"), "url": (e0.get("ext") or {}).get("url")}, quando=want[r], rev=rev, aut=aut["id"], sync=now_iso(), tent=e0.get("tent", 0)), "agendamento confirmado")
-                        if e0.get("st") != "agendado" or e0.get("aut") != aut["id"]:
-                            marcas.append({"doc": doc, "patch": {}, "evento": ("agendado", f"{r} · {want[r]} · {nome} uuid {uuid}")})
-                    want.pop(r, None)
-                else:
-                    if (e0.get("tent") or 0) >= MAX_TENT:
-                        mark(r, plat_entry("falha", ext={"uuid": uuid, "id": p.get("id")}, quando=want[r], rev=rev, aut=aut["id"], erro="Registro na plataforma não confere: " + "; ".join(erros), erro_cod="divergente", sync=now_iso(), tent=e0.get("tent")), "divergente após tentativas")
-                    else:
-                        acoes.append({"tipo": "metricool_atualizar", "doc": doc, "uuid": uuid, "id": p.get("id"), "blogId": c.get("metricool_blog_id"),
-                                      "info": build_info(snap, sorted(quer), want[r], [], formato), "precisa_midia": True, "redes": sorted(quer), "quando": want[r], "snap": snap, "formato": formato,
-                                      "claim": {"plat": {rr: dict(plat.get(rr) or {}, st="enviando", aut=aut["id"], desde=now_iso(), tent=(plat.get(rr) or {}).get("tent", 0) + 1) for rr in quer}},
-                                      "motivo": "corrigir: " + "; ".join(erros)})
-                    want.pop(r, None)
-                    break
-
-        # 3) redes autorizadas ainda sem agendamento -> adotar existente ou criar
-        grupos = {}
-        for r, q in want.items():
-            grupos.setdefault(q, []).append(r)
-        for q, redes in sorted(grupos.items()):
-            redes = sorted(redes)
-            fora = [r for r in redes if r not in conectadas]
-            for r in fora:
-                e0 = plat.get(r) or {}
-                if not (e0.get("st") == "falha" and e0.get("aut") == aut["id"] and e0.get("erro_cod") == "rede_nao_conectada"):
-                    mark(r, plat_entry("falha", quando=q, rev=rev, aut=aut["id"], erro=f"{c['redes'].get(r, r)} não está conectado ao {nome}. Conecte o perfil no {nome} para esta rede poder ser agendada.", erro_cod="rede_nao_conectada", desde=now_iso()), "rede não conectada")
-            redes = [r for r in redes if r in conectadas]
-            if not redes:
-                continue
-            if q_dt(q) <= AGORA + dt.timedelta(minutes=5):
-                for r in redes:
-                    e0 = plat.get(r) or {}
-                    if e0.get("erro_cod") != "horario_passou" or e0.get("aut") != aut["id"]:
-                        mark(r, plat_entry("falha", quando=q, rev=rev, aut=aut["id"], erro=f"O horário {q.replace('T', ' ')} já passou sem confirmação. Defina nova data nos Detalhes: nada sai imediatamente.", erro_cod="horario_passou", desde=now_iso()), "horário passou")
-                continue
-            adot = match_post(posts, q, snap.get("texto", ""), usados)
-            if adot and set(redes) <= set(post_redes(adot).keys()):
-                usados.add(str(adot.get("uuid")))
-                for r in redes:
-                    e0 = plat.get(r) or {}
-                    erros = verifica(adot, q, r, snap, formato)
-                    if erros:
-                        mark(r, plat_entry("enviado", ext={"uuid": str(adot.get("uuid")), "id": adot.get("id")}, quando=q, rev=rev, aut=aut["id"], desde=now_iso(), tent=e0.get("tent", 0)), "encontrado na plataforma; será corrigido na próxima conferência")
-                    else:
-                        mark(r, plat_entry("agendado", ext={"uuid": str(adot.get("uuid")), "id": adot.get("id")}, quando=q, rev=rev, aut=aut["id"], sync=now_iso(), tent=e0.get("tent", 0)), "agendamento existente adotado e conferido")
-                marcas.append({"doc": doc, "patch": {}, "evento": ("agendado", f"{', '.join(redes)} · {q} · já existia no {nome} (uuid {adot.get('uuid')}); nenhum envio repetido")})
-                continue
-            # já mandamos e ainda não apareceu?
-            pend = [plat.get(r) or {} for r in redes]
-            enviando = [e for e in pend if e.get("st") in ("enviando", "enviado") and e.get("aut") == aut["id"]]
-            if enviando:
-                idade = min(((dt.datetime.now(dt.timezone.utc) - (parse_iso(e.get("desde") or "") or dt.datetime.now(dt.timezone.utc))).total_seconds() / 60) for e in enviando)
-                tent = max(e.get("tent") or 0 for e in enviando)
-                if idade < ESPERA_ENVIO_MIN:
-                    continue  # aguardando: não repetir
-                if tent >= MAX_TENT:
-                    for r in redes:
-                        mark(r, plat_entry("falha", quando=q, rev=rev, aut=aut["id"], erro=f"{tent} envios sem o agendamento aparecer no {nome}. Confira o {nome} e depois retire e dê a aprovação de novo para reenviar.", erro_cod="sem_confirmacao", desde=now_iso(), tent=tent), "sem confirmação após tentativas")
+                if e0.get("aut") == aut["id"] and e0.get("st") in ATIVOS + ("concluido", "falha"):
                     continue
-            else:
-                tent = max((e.get("tent") or 0) for e in pend) if pend else 0
-                if any(e.get("st") == "falha" and e.get("aut") == aut["id"] for e in pend):
-                    continue  # falha registrada para esta autorização: espera ação do usuário
-                if any(e.get("aut") != aut["id"] for e in pend):
-                    tent = 0
-            acoes.append({"tipo": "metricool_criar", "doc": doc, "blogId": c.get("metricool_blog_id"), "redes": redes, "quando": q,
-                          "snap": snap, "formato": formato, "aut": aut["id"], "precisa_midia": True,
-                          "info": build_info(snap, redes, q, [], formato),
-                          "claim": {"plat": {r: plat_entry("enviando", quando=q, rev=rev, aut=aut["id"], desde=now_iso(), tent=tent + 1) for r in redes}},
-                          "esperado": {"aut_id": aut["id"], "rev": rev}})
+                if r not in conectadas:
+                    mark(r, plat_entry("falha", quando=q, rev=rev, aut=aut["id"], erro=f"{c['redes'].get(r, r)} não é agendado pelo {nome} nesta Central.", erro_cod="rede_nao_conectada", desde=now_iso()), "rede não conectada")
+                    continue
+                if q_dt(q) <= AGORA + dt.timedelta(minutes=5):
+                    mark(r, plat_entry("falha", quando=q, rev=rev, aut=aut["id"], erro=f"O horário {q.replace('T', ' ')} já passou sem confirmação. Defina nova data nos Detalhes: nada sai imediatamente.", erro_cod="horario_passou", desde=now_iso()), "horário passou")
+                    continue
+                grupos.setdefault(q, []).append(r)
+            for q, redes in sorted(grupos.items()):
+                redes = sorted(redes)
+                acoes.append({"tipo": "mlabs_executor", "pedido": "agendar", "doc": doc, "redes": redes, "quando": q,
+                              "snap": aut.get("snap") or {}, "aut": aut["id"],
+                              "claim": {"plat": {r: plat_entry("encaminhado", quando=q, rev=rev, aut=aut["id"], desde=now_iso()) for r in redes}},
+                              "esperado": {"aut_id": aut["id"], "rev": rev}})
         if patch_plat:
             marcas.append({"doc": doc, "patch": {"plat": patch_plat}})
 
-        # 4) exclusão: cancelar antes, limpar depois
-        if exc and exc.get("estado") not in ("concluido",):
-            ativos = [r for r, e in plat.items() if e and e.get("st") in ("agendado", "enviando", "enviado", "cancelando") and r not in patch_plat]
-            ativos += [r for r, e in patch_plat.items() if e.get("st") in ("agendado", "enviando", "enviado", "cancelando")]
-            publicado = any(e and e.get("st") == "concluido" for e in list(plat.values()) + list(patch_plat.values()))
-            if ativos or any(a["doc"] == doc and a["tipo"] == "metricool_cancelar" for a in acoes):
+        # 3) exclusão: cancelar antes, limpar depois
+        if exc and exc.get("estado") != "concluido":
+            ativos = [r for r, e in plat.items() if e and e.get("st") in ATIVOS]
+            publicado = any(e and e.get("st") == "concluido" for e in plat.values())
+            if ativos:
                 if exc.get("estado") != "cancelando":
                     marcas.append({"doc": doc, "patch": {"excluido": dict(exc, estado="cancelando", publicado=publicado)}})
             elif exc.get("estado") in ("cancelando", "pendente", "limpando", "erro"):
@@ -379,6 +165,7 @@ def plano(central, dump, posts_path=None, sem_conexao=None):
 
     return {"central": central, "plataforma": c["plataforma"], "agora": AGORA.strftime("%Y-%m-%dT%H:%M"),
             "status_plataforma": status, "acoes": acoes, "marcas": marcas, "avisos": avisos}
+
 
 # ---------------- Cunha Law: publicação direta no Instagram por rotina do claude.ai ----------------
 def _get(url):
@@ -1595,23 +1382,20 @@ def limpar(central, dump, doc, executar=False, publicados=None):
             (feitos if g("push", "origin", m.get("branch") or "main").returncode == 0 else falhas).append("github:" + os.path.relpath(repo_dir, clone))
     return {"doc": doc, "remover_do_artifact": artifact, "assets": assets, "locais": locais, "mantidos_compartilhados": manter,
             "executado": executar, "na_lixeira": feitos, "falhas": falhas,
-            "repo_dir": repo_dir, "aviso": "Mídia já enviada ao Metricool fica no servidor deles; a API não permite apagar. O histórico do git guarda versões antigas do repositório." if central == "marcelao" else ""}
+            "repo_dir": repo_dir, "aviso": "O histórico do git guarda versões antigas do repositório." if central == "marcelao" else ""}
 
 # ---------------- migração ----------------
-def migrar(central, dump, posts_path=None):
+def migrar(central, dump):
     """Cria fluxo/<id> para as peças antigas, sem inventar aprovação nem autorização.
     - aprovação: só o que o usuário já tinha aprovado na central antiga (status "aprovado") vira aprov.on, marcado como legado.
     - ajuste pedido: vira alteração registrada.
-    - "pode postar" antigo NÃO vira autorização, exceto quando a peça já está de fato agendada na plataforma
-      (aí a autorização legada é registrada para não cancelar um agendamento real).
+    - "pode postar" antigo NÃO vira autorização.
     """
     c = CFG["centrais"][central]
     pecas = load_dir(os.path.join(dump, "pecas"))
     fluxo = load_dir(os.path.join(dump, "fluxo"))
-    posts = load_posts(posts_path)
     tzl = ZoneInfo(c.get("fuso_legado_grade") or "America/Sao_Paulo")
     out = []
-    usados = set()
     for pid, p in sorted(pecas.items()):
         if pid in fluxo:
             continue
@@ -1632,20 +1416,8 @@ def migrar(central, dump, posts_path=None):
             q = local.astimezone(SP).strftime("%Y-%m-%dT%H:%M")
             redes = c["padrao_redes"].get(p.get("tipo"), ["instagram"])
             f["agenda"] = {"redes": redes, "quando": {r: q for r in redes}, "origem": f"{hora} ({'Orlando' if central == 'cunha' else 'Brasília'})"}
-            if p.get("postar") and st == "aprovado" and posts:
-                txt = (p.get("legenda") or "")
-                cand = [x for x in posts if post_dt(x) == q and not x.get("draft") and str(x.get("uuid")) not in usados
-                        and (norm(x.get("text"))[:40] == norm(txt)[:40] or (norm(txt)[:25] and norm(txt)[:25] in norm(x.get("text"))))]
-                if len(cand) == 1:
-                    x = cand[0]
-                    usados.add(str(x.get("uuid")))
-                    rs = [r for r in post_redes(x) if r in c["redes"]]
-                    f["aut"] = {"id": "legado-" + str(x.get("uuid")), "rev": 1, "redes": {r: q for r in rs}, "por": "legado", "em": p.get("postar_em") or em,
-                                "legado": True, "snap": {"titulo": p.get("titulo"), "texto": None, "midia_n": len(x.get("media") or []), "formato": p.get("tipo"), "data": data}}
-                    f["agenda"] = {"redes": rs, "quando": {r: q for r in rs}, "origem": f["agenda"]["origem"]}
-                    f["plat"] = {r: plat_entry("enviado", ext={"uuid": str(x.get("uuid")), "id": x.get("id")}, quando=q, rev=1, aut=f["aut"]["id"], desde=now_iso()) for r in rs}
         out.append({"doc": pid, "data": f, "pecas_patch": {"rev": 1} if not p.get("rev") else None,
-                    "legado_postar": bool(p.get("postar")), "agendado_encontrado": "aut" in f})
+                    "legado_postar": bool(p.get("postar"))})
     return {"central": central, "migrar": out}
 
 def main():
@@ -1679,7 +1451,7 @@ def main():
         print(json.dumps({"ok": True, "pasta": alvo}))
         return
     if cmd == "plano":
-        r = plano(central, dump, opt.get("posts"), opt.get("sem-conexao"))
+        r = plano(central, dump, opt.get("sem-conexao"))
     elif cmd == "zoho-criar":
         r = zoho_criar(central, dump)
     elif cmd == "zoho-listar":
@@ -1711,7 +1483,7 @@ def main():
         pub = [l.strip() for l in open(opt["publicados"])] if opt.get("publicados") else None
         r = limpar(central, dump, rest[0], bool(opt.get("executar")), pub)
     elif cmd == "migrar":
-        r = migrar(central, dump, opt.get("posts"))
+        r = migrar(central, dump)
     else:
         print(__doc__)
         sys.exit(2)
