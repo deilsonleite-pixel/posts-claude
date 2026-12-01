@@ -3,9 +3,16 @@
   "centrais": {
     "marcelao": {
       "nome": "Central Marcelão",
-      "plataforma": "metricool",
-      "plataforma_nome": "Metricool",
-      "metricool_blog_id": "7370375",
+      "plataforma": "mlabs",
+      "plataforma_nome": "mLabs",
+      "mlabs": {
+        "profile_id": "ext_ODI1OTE5NA.4i7Y-6ao0h63RgnZ-EJOSP",
+        "canais": {
+          "instagram": "instagram",
+          "facebook": "facebook"
+        },
+        "obs": "Agendamento do Marcelão é só no mLabs (Deilson, 01/12/2026). Quem agenda e cancela é o executor do mLabs (thread do projeto com o conector mLabs)."
+      },
       "redes": {
         "instagram": "Instagram",
         "facebook": "Facebook",
@@ -35,7 +42,7 @@
         "branch": "main",
         "pasta": "marcelao",
         "clone_local": ".",
-        "obs": "Repositório informado pelo Deilson em 15/10/2026 (substitui o Google Drive). Preencher repo (dono/nome), clone_local e confirmar que é público para o Metricool baixar."
+        "obs": "Repositório informado pelo Deilson em 15/10/2026 (substitui o Google Drive). Guarda a arte final da versão autorizada."
       }
     },
     "cunha": {
@@ -103,7 +110,11 @@
       "redes_extras_obs": "twitter (X @leofaiad) suspenso em 27/10/2026 até o Deilson decidir se posta no perfil pessoal do Leopoldo; para religar, voltar \"twitter\" aqui.",
       "mlabs": {
         "profile_id": "ext_ODU3Njc3MA.qIkzLvvp0GbetUm__gFrr8",
-        "canais": {"instagram": "instagram", "facebook": "facebook", "threads": "threads"},
+        "canais": {
+          "instagram": "instagram",
+          "facebook": "facebook",
+          "threads": "threads"
+        },
         "obs": "Plano B de post e carrossel (Deilson 13/11/2026): só quando o Zoho falha de vez. Perfil Cunha Law no mLabs."
       },
       "ig_user_id": "17841459319979037",
