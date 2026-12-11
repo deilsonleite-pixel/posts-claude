@@ -3,9 +3,8 @@
   "centrais": {
     "marcelao": {
       "nome": "Central Marcelão",
-      "plataforma": "metricool",
-      "plataforma_nome": "Metricool",
-      "metricool_blog_id": "7370375",
+      "plataforma": "mlabs",
+      "plataforma_nome": "mLabs",
       "redes": {
         "instagram": "Instagram",
         "facebook": "Facebook",
@@ -34,25 +33,21 @@
         "repo": "deilsonleite-pixel/posts-claude",
         "branch": "main",
         "pasta": "marcelao",
-        "clone_local": ".",
-        "obs": "Repositório informado pelo Deilson em 15/10/2026 (substitui o Google Drive). Preencher repo (dono/nome), clone_local e confirmar que é público para o Metricool baixar."
+        "clone_local": "."
       }
     },
     "cunha": {
       "nome": "Central Cunha Law",
-      "plataforma": "zoho",
-      "plataforma_nome": "Zoho Social",
+      "plataforma": "mlabs",
+      "plataforma_nome": "mLabs",
       "redes": {
         "instagram": "Instagram",
         "facebook": "Facebook",
-        "youtube": "YouTube",
-        "twitter": "X",
         "threads": "Threads"
       },
       "redes_conectadas": [
         "instagram",
         "facebook",
-        "twitter",
         "threads"
       ],
       "padrao_redes": {
@@ -68,46 +63,18 @@
           "instagram"
         ]
       },
-      "fuso_legado_grade": "America/New_York",
       "midia": {
-        "hospedagem": "github",
-        "repo": "deilsonleite-pixel/posts-claude",
-        "branch": "main",
-        "pasta": "cunhalaw",
-        "clone_local": "."
+        "hospedagem": "central",
+        "obs": "A arte da Cunha Law não passa pelo GitHub (Deilson, 09/11/2026): o executor do mLabs usa a arte da Central."
       },
-      "zoho_ate": "2026-10-20",
-      "repo_raw": "https://raw.githubusercontent.com/deilsonleite-pixel/posts-claude/main/cunhalaw/",
-      "rotina_inclui": [
-        "2026-10-15-ajuste-status-justica",
-        "2026-10-16-ead-sem-extensao",
-        "2026-10-19-visto-x-status",
-        "2026-10-19-prazo-21-anos"
-      ],
-      "zoho": {
-        "accounts": "https://accounts.zoho.com",
-        "api": "https://social.zoho.com/social/v2",
-        "portal_id": "792262453",
-        "brand_id": "1215134000000018039",
-        "redes": {
-          "instagram": "instagram",
-          "facebook": "facebookpage",
-          "youtube": "youtube",
-          "twitter": "twitter",
-          "threads": "threadsbyig"
-        }
-      },
-      "redes_extras": [
-        "threads"
-      ],
-      "redes_extras_obs": "twitter (X @leofaiad) suspenso em 27/10/2026 até o Deilson decidir se posta no perfil pessoal do Leopoldo; para religar, voltar \"twitter\" aqui.",
       "mlabs": {
         "profile_id": "ext_ODU3Njc3MA.qIkzLvvp0GbetUm__gFrr8",
-        "canais": {"instagram": "instagram", "facebook": "facebook", "threads": "threads"},
-        "obs": "Plano B de post e carrossel (Deilson 13/11/2026): só quando o Zoho falha de vez. Perfil Cunha Law no mLabs."
-      },
-      "ig_user_id": "17841459319979037",
-      "fb_page_id": "219015837972386"
+        "canais": {
+          "instagram": "instagram",
+          "facebook": "facebook",
+          "threads": "threads"
+        }
+      }
     }
   }
 }
